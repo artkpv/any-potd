@@ -7,9 +7,10 @@ mkdir -p ~/Downloads/pictures
 SOURCE="${1:-bing}"
 QUERY="${2:-}"
 TARGET="$HOME/Downloads/pictures/${SOURCE}-potd.jpg"
+SCRIPT_DIR=$( cd -- "$( dirname -- "${BASH_SOURCE[0]}" )" &> /dev/null && pwd )
 
 # Prepare python command
-CMD="/usr/bin/python3 $HOME/code/any-photo-of-the-day/any_potd.py"
+CMD="/usr/bin/python3 $SCRIPT_DIR/any_potd.py"
 
 # Use Unsplash API key from environment variable if source is unsplash
 if [ "$SOURCE" == "unsplash" ]; then
@@ -58,7 +59,13 @@ if eval $CMD '"$SOURCE"' '"$TARGET"'; then
     ln -sf "$TARGET" "$SYMLINK"
 
     # Set wallpaper using the symlink
-    feh --no-fehbg --bg-fill "$SYMLINK"
+    if [ -n "$WAYLAND_DISPLAY" ] || [ -n "$SWAYSOCK" ]; then
+        # feh sets the X11 root window, which doesn't exist under Wayland/Sway
+        # (silently "succeeds" but nothing is drawn)
+        swaymsg output '*' bg "$SYMLINK" fill
+    else
+        feh --no-fehbg --bg-fill "$SYMLINK"
+    fi
 else
     notify-send "Wallpaper Update" "Failed to download image from $SOURCE"
 fi
