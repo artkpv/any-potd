@@ -7,7 +7,7 @@ mkdir -p ~/Downloads/pictures
 SOURCE="${1:-bing}"
 QUERY="${2:-}"
 TARGET="$HOME/Downloads/pictures/${SOURCE}-potd.jpg"
-SCRIPT_DIR=$( cd -- "$( dirname -- "${BASH_SOURCE[0]}" )" &> /dev/null && pwd )
+SCRIPT_DIR=$( cd -- "$( dirname -- "$(readlink -f "${BASH_SOURCE[0]}")" )" &> /dev/null && pwd )
 
 # Prepare python command
 CMD="/usr/bin/python3 $SCRIPT_DIR/any_potd.py"
