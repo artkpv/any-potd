@@ -12,6 +12,14 @@ Supported sources:
 - unsplash: Unsplash random photos (with optional topics)
 - flickr: Flickr Explore (interesting photos)
 - pexels: Pexels curated photos
+- iotd: NASA Image of the Day (nasa.gov)
+- spotlight: Windows Spotlight lock-screen photo
+- natgeo: National Geographic Photo of the Day
+- wallhaven: Wallhaven top wallpaper of the day
+- eso: ESO Picture of the Week
+- webb: ESA/Webb Picture of the Month
+- goes: NOAA GOES-19 live full-disk Earth
+- cleveland: Cleveland Museum of Art — random CC0 painting
 """
 
 import argparse
@@ -155,14 +163,76 @@ def download_bing(target: str):
     download_and_save(img_url, target)
 
 
+USER_AGENT = 'any-potd/1.0 (https://github.com/artkpv/any-potd)'
+
+
+def fetch_rss_items(url: str, headers: Optional[dict] = None) -> list:
+    """Fetch an RSS feed and return its <item> elements (newest first)"""
+    import xml.etree.ElementTree as ET
+
+    response = retry_request(url, headers=headers or {'User-Agent': USER_AGENT})
+    channel = ET.fromstring(response.content).find('channel')
+    items = channel.findall('item') if channel is not None else []
+    if not items:
+        raise Exception(f"No items found in RSS feed {url}")
+    return items
+
+
+def download_first_available(urls: list, target: str, headers: Optional[dict] = None):
+    """Download the first URL in `urls` that responds successfully"""
+    last_error = None
+    for url in urls:
+        try:
+            download_and_save(url, target, headers=headers)
+            return
+        except requests.RequestException as e:
+            log_verbose(f"Not available: {url} ({e})")
+            last_error = e
+    raise Exception(f"None of the image URLs could be downloaded: {last_error}")
+
+
+def nasa_apod_from_feed() -> str:
+    """Return today's APOD image URL from the science.nasa.gov 'APOD Basic' RSS feed.
+
+    This is the feed the APOD web page (apod.nasa.gov -> science.nasa.gov/apod/)
+    links to; it needs no API key and keeps working when api.nasa.gov is down.
+    """
+    from urllib.parse import parse_qs, urlencode
+
+    ns = {'apod': 'https://science.nasa.gov/apod/'}
+    item = fetch_rss_items("https://science.nasa.gov/feed/apod-basic/")[0]
+    log_verbose(f"Title: {item.findtext('title', 'Unknown')}")
+    log_verbose(f"Date: {item.findtext('pubDate', 'Unknown')}")
+
+    hdurl = item.findtext('apod:hdurl', namespaces=ns)
+    if not hdurl:
+        raise Exception("No image URL found in APOD feed")
+
+    # hdurl is a resizing endpoint whose ?w= is the original width (can be
+    # 45,000px+). Cap it at 4K so the download stays reasonable.
+    parsed = urlparse(hdurl)
+    width = int(parse_qs(parsed.query).get('w', ['3840'])[0])
+    return parsed._replace(query=urlencode({'w': min(width, 3840), 'fit': 'clip'})).geturl()
+
+
 def download_nasa(target: str, api_key: str = "DEMO_KEY"):
-    """Download NASA Astronomy Picture of the Day"""
+    """Download NASA Astronomy Picture of the Day.
+
+    Uses api.nasa.gov first; if that fails (outage, rate limit, bad key),
+    falls back to the RSS feed behind the public APOD page.
+    """
     log_verbose("Fetching NASA APOD")
 
-    # Request with thumbs=True so videos return a thumbnail image
+    # Request with thumbs=True so videos return a thumbnail image.
+    # One quick attempt only: the feed fallback is cheaper than waiting out retries.
     url = "https://api.nasa.gov/planetary/apod"
     params = {'api_key': api_key, 'thumbs': 'true'}
-    data = retry_request(url, params=params).json()
+    try:
+        data = retry_request(url, params=params, max_retries=1, timeout=15).json()
+    except requests.RequestException as e:
+        log_verbose(f"APOD API failed ({e}); falling back to the APOD page feed")
+        download_and_save(nasa_apod_from_feed(), target)
+        return
 
     if data.get('media_type') == 'video':
         # Use thumbnail when today's APOD is a video
@@ -465,6 +535,185 @@ def download_flickr(target: str, api_key: str):
     download_and_save(img_url, target)
 
 
+def download_nasa_iotd(target: str):
+    """Download NASA Image of the Day (nasa.gov, published each weekday)"""
+    log_verbose("Fetching NASA Image of the Day")
+
+    item = fetch_rss_items("https://www.nasa.gov/feeds/iotd-feed/")[0]
+    log_verbose(f"Title: {item.findtext('title', 'Unknown')}")
+    log_verbose(f"Date: {item.findtext('pubDate', 'Unknown')}")
+
+    enclosure = item.find('enclosure')
+    img_url = enclosure.get('url') if enclosure is not None else None
+    if not img_url:
+        raise Exception("No image URL found in NASA Image of the Day feed")
+
+    download_and_save(img_url, target, headers={'User-Agent': USER_AGENT})
+
+
+def download_spotlight(target: str):
+    """Download the current Windows Spotlight image (Microsoft's lock-screen photo).
+
+    The endpoint is undocumented (reverse-engineered from Windows 10/11 traffic)
+    and may change without notice.
+    """
+    import json
+
+    log_verbose("Fetching Windows Spotlight image")
+
+    url = "https://fd.api.iris.microsoft.com/v4/api/selection"
+    params = {'placement': '88000820', 'bcnt': '1', 'country': 'US', 'locale': 'en-US', 'fmt': 'json'}
+    data = retry_request(url, params=params).json()
+
+    items = data.get('batchrsp', {}).get('items', [])
+    if not items:
+        raise Exception("No items found in Windows Spotlight response")
+
+    # Each item is a JSON document serialized as a string
+    ad = json.loads(items[0]['item']).get('ad', {})
+    img_url = ad.get('landscapeImage', {}).get('asset')
+    if not img_url:
+        raise Exception("No landscape image found in Windows Spotlight response")
+
+    log_verbose(f"Title: {ad.get('title', 'Unknown')}")
+    log_verbose(f"Copyright: {ad.get('copyright', 'Unknown')}")
+
+    download_and_save(img_url, target)
+
+
+def download_natgeo(target: str):
+    """Download National Geographic Photo of the Day (scraped from the page's og:image)"""
+    import html
+    import re
+
+    log_verbose("Fetching National Geographic Photo of the Day")
+
+    page = retry_request("https://www.nationalgeographic.com/photo-of-the-day",
+                         headers={'User-Agent': USER_AGENT}).text
+
+    def meta(prop: str) -> Optional[str]:
+        match = re.search(rf'<meta[^>]+property="{prop}"[^>]+content="([^"]+)"', page)
+        return html.unescape(match.group(1)) if match else None
+
+    img_url = meta('og:image')
+    if not img_url:
+        raise Exception("No og:image found on the Nat Geo Photo of the Day page (layout may have changed)")
+    log_verbose(f"Title: {meta('og:title') or 'Unknown'}")
+
+    download_and_save(img_url, target, headers={'User-Agent': USER_AGENT})
+
+
+def download_wallhaven(target: str):
+    """Download today's top-voted general (SFW, landscape) wallpaper from Wallhaven"""
+    log_verbose("Fetching Wallhaven top wallpaper of the day")
+
+    url = "https://wallhaven.cc/api/v1/search"
+    # categories=100 -> general only (no anime/people); purity=100 -> SFW only
+    params = {'sorting': 'toplist', 'topRange': '1d', 'categories': '100',
+              'purity': '100', 'ratios': 'landscape'}
+    wallpapers = retry_request(url, params=params, headers={'User-Agent': USER_AGENT}).json().get('data', [])
+    if not wallpapers:
+        raise Exception("No wallpapers found in Wallhaven toplist")
+
+    top = wallpapers[0]
+    log_verbose(f"Wallpaper: {top.get('url', 'Unknown')} ({top.get('resolution', '?')})")
+
+    download_and_save(top['path'], target, headers={'User-Agent': USER_AGENT})
+
+
+def download_djangoplicity_feed(target: str, feed_url: str, label: str):
+    """Download the latest image from an ESO/ESA-Webb style "picture of the week/month" feed.
+
+    Both sites serve images from a CDN in several sizes. 'screen' is small and
+    'large' can be ~100MB, so prefer the 'wallpaper5' rendition.
+    """
+    import re
+
+    log_verbose(f"Fetching {label}")
+
+    item = fetch_rss_items(feed_url)[0]
+    log_verbose(f"Title: {item.findtext('title', 'Unknown')}")
+    log_verbose(f"Date: {item.findtext('pubDate', 'Unknown')}")
+
+    # ESO puts the 'screen' image in <enclosure>; Webb only in the description HTML
+    enclosure = item.find('enclosure')
+    screen_url = enclosure.get('url') if enclosure is not None else None
+    if not screen_url:
+        match = re.search(r'https://cdn\.[^"\s]+/screen/[^"\s]+\.jpg', item.findtext('description', ''))
+        screen_url = match.group(0) if match else None
+    if not screen_url:
+        raise Exception(f"No image URL found in {label} feed")
+
+    download_first_available([screen_url.replace('/screen/', '/wallpaper5/'), screen_url],
+                             target, headers={'User-Agent': USER_AGENT})
+
+
+def download_eso(target: str):
+    """Download ESO Picture of the Week (European Southern Observatory, weekly)"""
+    download_djangoplicity_feed(target, "https://www.eso.org/public/images/potw/feed/",
+                                "ESO Picture of the Week")
+
+
+def download_webb(target: str):
+    """Download ESA/Webb Picture of the Month (James Webb Space Telescope, monthly)"""
+    download_djangoplicity_feed(target, "https://esawebb.org/images/potm/feed/",
+                                "ESA/Webb Picture of the Month")
+
+
+def download_goes(target: str):
+    """Download the latest NOAA GOES-19 full-disk Earth image (GeoColor, updated every 10 minutes)"""
+    log_verbose("Fetching NOAA GOES-19 full-disk GeoColor image (Americas)")
+    # 5424x5424 is ~10MB; the 10848 version is barely larger on disk but 4x the pixels
+    img_url = "https://cdn.star.nesdis.noaa.gov/GOES19/ABI/FD/GEOCOLOR/5424x5424.jpg"
+    download_and_save(img_url, target, headers={'User-Agent': USER_AGENT})
+
+
+def download_cleveland(target: str):
+    """Download a random CC0 painting from the Cleveland Museum of Art Open Access API"""
+    import random
+
+    log_verbose("Fetching Cleveland Museum of Art painting")
+
+    url = "https://openaccess-api.clevelandart.org/api/artworks/"
+    params = {'has_image': '1', 'cc0': '1', 'type': 'Painting', 'limit': '1'}
+    headers = {'User-Agent': USER_AGENT}
+
+    # Ask for the total first, then fetch one painting at a random offset
+    total = retry_request(url, params=params, headers=headers).json().get('info', {}).get('total', 0)
+    if not total:
+        raise Exception("No paintings found in Cleveland Museum of Art collection")
+    params['skip'] = str(random.randrange(total))
+    artworks = retry_request(url, params=params, headers=headers).json().get('data', [])
+    if not artworks:
+        raise Exception("No artwork returned from Cleveland Museum of Art")
+
+    art = artworks[0]
+    images = art.get('images') or {}
+    # 'print' is ~3000px JPEG; 'full' is a huge TIFF; 'web' is ~900px
+    img_url = (images.get('print') or {}).get('url') or (images.get('web') or {}).get('url')
+    if not img_url:
+        raise Exception("Selected artwork has no downloadable image")
+
+    creators = ', '.join(c.get('description', '') for c in art.get('creators') or [])
+    log_verbose(f"Title: {art.get('title', 'Unknown')}")
+    log_verbose(f"Artist: {creators or 'Unknown'}" + (f", {art['creation_date']}" if art.get('creation_date') else ""))
+
+    download_and_save(img_url, target, headers=headers)
+
+
+# Newer no-key sources: source name -> download function taking only the target path
+NO_KEY_SOURCES = {
+    'iotd': download_nasa_iotd,
+    'spotlight': download_spotlight,
+    'natgeo': download_natgeo,
+    'wallhaven': download_wallhaven,
+    'eso': download_eso,
+    'webb': download_webb,
+    'goes': download_goes,
+    'cleveland': download_cleveland,
+}
+
+
 def main():
     """Main CLI entry point"""
     global VERBOSE
@@ -483,6 +732,14 @@ Supported sources:
   unsplash    Unsplash random photos (API key required)
   flickr      Flickr Explore interesting photos (API key required)
   pexels      Pexels curated photos (API key required)
+  iotd        NASA Image of the Day, weekdays (no key needed)
+  spotlight   Windows Spotlight lock-screen photo (no key needed)
+  natgeo      National Geographic Photo of the Day (no key needed)
+  wallhaven   Wallhaven top wallpaper of the day (no key needed)
+  eso         ESO Picture of the Week (no key needed)
+  webb        ESA/Webb Picture of the Month (no key needed)
+  goes        NOAA GOES-19 live full-disk Earth, every 10 min (no key needed)
+  cleveland   Cleveland Museum of Art random CC0 painting (no key needed)
 
 Examples:
   any_potd bing wallpaper.jpg
@@ -495,12 +752,14 @@ Examples:
   any_potd unsplash mountain.jpg --unsplash-api-key YOUR_KEY --query "mountain sunset"
   any_potd flickr explore.jpg --flickr-api-key YOUR_KEY
   any_potd pexels curated.jpg --pexels-api-key YOUR_KEY
+  any_potd spotlight spotlight.jpg --verbose
         """
     )
 
     parser.add_argument(
         'source',
-        choices=['bing', 'nasa', 'earthobs', 'epic', 'wikipedia', 'met', 'unsplash', 'flickr', 'pexels'],
+        choices=['bing', 'nasa', 'earthobs', 'epic', 'wikipedia', 'met', 'unsplash', 'flickr', 'pexels',
+                 'iotd', 'spotlight', 'natgeo', 'wallhaven', 'eso', 'webb', 'goes', 'cleveland'],
         help='Photo source'
     )
 
@@ -567,6 +826,8 @@ Examples:
             download_wikipedia(args.target)
         elif args.source == 'met':
             download_met_museum(args.target)
+        elif args.source in NO_KEY_SOURCES:
+            NO_KEY_SOURCES[args.source](args.target)
         elif args.source == 'unsplash':
             if not args.unsplash_api_key:
                 print("Error: --unsplash-api-key is required for Unsplash source", file=sys.stderr)
